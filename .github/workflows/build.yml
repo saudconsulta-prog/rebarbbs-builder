@@ -1,0 +1,161 @@
+# Rebar BBS - build and publish from the private source repository.
+# Copyright (c) 2026 Ahmed Awad. All rights reserved. See LICENSE.
+#
+# This repository holds only these build steps: no source code. The run checks out the private repository
+# saudconsulta-prog/rebar-bbs-autocad with secret BUILD_TOKEN, builds and tests it on Windows, and (when "publish" is
+# ticked) puts the installer on https://ahmed-awad.pages.dev/rebarbbs/. Nothing is uploaded as a run artifact and the
+# log here shows only a short summary; the full result is written to branch ci-status of the private repository.
+# Only the owner of this repository can start it.
+name: Build Rebar BBS
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref: { description: "Branch or commit of the private source", required: true, default: main }
+      publish: { description: "Publish to the blog (off = build and check only, as a test)", type: boolean, default: false }
+
+permissions: {}
+
+concurrency:
+  group: build-rebarbbs
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.actor == github.repository_owner
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      SRC_REPO: saudconsulta-prog/rebar-bbs-autocad
+    steps:
+      - name: Source (private)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SRC_REPO }}
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.BUILD_TOKEN }}
+          path: RebarBBS
+          persist-credentials: false
+
+      - name: What to release
+        id: rel
+        shell: pwsh
+        env:
+          IP: ${{ inputs.publish }}
+        run: |
+          $r = Get-Content RebarBBS/release.json -Raw -Encoding utf8 | ConvertFrom-Json
+          $v = [string]$r.version; $n = [string]$r.notes; $ne = [string]$r.notes_en
+          $pub = $env:IP -eq 'true'
+          if ($v -notmatch '^\d+\.\d+\.\d+$') { throw "Bad version '$v' in release.json" }
+          $props = ([xml](Get-Content RebarBBS/Directory.Build.props)).Project.PropertyGroup.Version | Where-Object { $_ } | Select-Object -First 1
+          $live = (Invoke-RestMethod "https://ahmed-awad.pages.dev/rebarbbs/latest.json?t=$([DateTime]::UtcNow.Ticks)" -Headers @{ 'Cache-Control' = 'no-cache' }).version
+          "Version $v, live $live, publish $pub"
+          $go = $true
+          if ($pub) {
+            if ($v -ne $props) { throw "release.json says $v but Directory.Build.props says ${props}" }
+            if (-not ($n + $ne).Trim()) { throw 'Write the notes (notes / notes_en in release.json)' }
+            if (-not ([version]$v -gt [version]$live)) { "::notice::$v is not newer than the live $live - nothing to publish"; $go = $false }
+          }
+          "go=$($go.ToString().ToLower())", "version=$v", "publish=$($pub.ToString().ToLower())", "live=$live", "sha=$(git -C RebarBBS rev-parse HEAD)" | Add-Content $env:GITHUB_OUTPUT
+          [IO.File]::WriteAllText("$env:RUNNER_TEMP/notes.txt", $n)
+          [IO.File]::WriteAllText("$env:RUNNER_TEMP/notes_en.txt", $ne)
+          [IO.File]::WriteAllText("$env:RUNNER_TEMP/notes_all.txt", (($ne, $n) | Where-Object { $_.Trim() }) -join "`n`n")
+
+      - uses: actions/setup-dotnet@v4
+        if: steps.rel.outputs.go == 'true'
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+
+      - name: NSIS
+        if: steps.rel.outputs.go == 'true'
+        shell: pwsh
+        run: |
+          $d = "${env:ProgramFiles(x86)}\NSIS"
+          if (-not (Test-Path "$d\makensis.exe")) { choco install nsis -y --no-progress | Out-Null; if ($LASTEXITCODE) { throw 'NSIS install failed' } }
+          $d | Add-Content $env:GITHUB_PATH
+
+      - name: Build (tests, bundle, installer)
+        id: build
+        if: steps.rel.outputs.go == 'true'
+        working-directory: RebarBBS
+        shell: pwsh
+        run: |
+          $v = '${{ steps.rel.outputs.version }}'
+          $pf = 'Directory.Build.props'; $x = Get-Content $pf -Raw
+          if ($x -notmatch "<Version>$([regex]::Escape($v))</Version>") {
+            Set-Content $pf ([regex]::Replace($x, '<Version>[^<]*</Version>', "<Version>$v</Version>")) -NoNewline
+          }
+          $log = "$env:RUNNER_TEMP/build.log"
+          $ok = $true
+          try { ./build-bundle.ps1 *> $log } catch { $_ | Out-File $log -Append; $ok = $false }
+          # Only a summary here: this log is public.
+          Get-Content $log | Select-String -Pattern '^\s*(Passed!|Failed!)|Warning\(s\)|Error\(s\)' | ForEach-Object { $_.Line.Trim() }
+          $exe = "artifacts/RebarBBS-Setup-$v.exe"
+          if (-not $ok -or -not (Test-Path $exe)) { throw 'The build failed - the full log is in ci-status of the private repository' }
+          if ((Get-Content artifacts/latest.json -Raw | ConvertFrom-Json).version -ne $v) { throw 'artifacts/latest.json has another version' }
+          "Installer ready ($([math]::Round((Get-Item $exe).Length / 1MB, 1)) MB)"
+
+      - name: Blog checkout
+        if: steps.build.outcome == 'success'
+        uses: actions/checkout@v4
+        with:
+          repository: saudconsulta-prog/ahmed-awad-site
+          token: ${{ secrets.BUILD_TOKEN }}
+          path: AhmedAwadSite
+
+      - name: Put it on the blog
+        id: blog
+        if: steps.build.outcome == 'success'
+        shell: pwsh
+        run: |
+          $a = @{ Version = '${{ steps.rel.outputs.version }}'; Blog = 'AhmedAwadSite'; Artifacts = 'RebarBBS/artifacts'; Release = 'RebarBBS/release.json'
+                  Notes = [IO.File]::ReadAllText("$env:RUNNER_TEMP/notes.txt"); NotesEn = [IO.File]::ReadAllText("$env:RUNNER_TEMP/notes_en.txt") }
+          if ('${{ steps.rel.outputs.publish }}' -eq 'true') { $a.Push = $true }
+          $log = "$env:RUNNER_TEMP/blog.log"
+          try { ./RebarBBS/ci/publish-to-blog.ps1 @a *> $log } catch { $_ | Out-File $log -Append; throw 'Blog step failed - see ci-status of the private repository' }
+          if ($a.Push) { 'Published to the blog' } else { 'Blog push checked, not published (test run)' }
+
+      - name: GitHub release (private repository)
+        if: steps.blog.outcome == 'success' && steps.rel.outputs.publish == 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.BUILD_TOKEN }}
+        run: |
+          $v = '${{ steps.rel.outputs.version }}'
+          $files = "RebarBBS/artifacts/RebarBBS-Setup-$v.exe", 'RebarBBS/artifacts/latest.json'
+          gh release create "v$v" @files --repo $env:SRC_REPO --target '${{ steps.rel.outputs.sha }}' --title "Rebar BBS $v" --notes-file "$env:RUNNER_TEMP/notes_all.txt" 2>&1 | Out-Null
+          if ($LASTEXITCODE) { gh release upload "v$v" @files --repo $env:SRC_REPO --clobber 2>&1 | Out-Null }
+
+      - name: Report to ci-status (private repository)
+        if: always()
+        continue-on-error: true
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.BUILD_TOKEN }}
+          RESULT: ${{ job.status }}
+          BUILD: ${{ steps.build.outcome }}
+          BLOG: ${{ steps.blog.outcome }}
+          VERSION: ${{ steps.rel.outputs.version }}
+          PUBLISH: ${{ steps.rel.outputs.publish }}
+          LIVE: ${{ steps.rel.outputs.live }}
+          SHA: ${{ steps.rel.outputs.sha }}
+          REF: ${{ inputs.ref }}
+        run: |
+          $tail = @()
+          foreach ($f in "$env:RUNNER_TEMP/build.log", "$env:RUNNER_TEMP/blog.log") { if (Test-Path $f) { $tail += Get-Content $f -Tail 60 } }
+          $text = (($tail -join "`n") -replace 'github_pat_\w+|gh[pousr]_\w+', '***') -replace 'x-access-token:[^@\s]+', 'x-access-token:***'
+          $s = [ordered]@{ result = $env:RESULT; version = $env:VERSION; publish = $env:PUBLISH; live_before = $env:LIVE
+                           build = $env:BUILD; blog = $env:BLOG; commit = $env:SHA; branch = $env:REF; event = 'builder'
+                           run = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID"
+                           time_utc = [DateTime]::UtcNow.ToString('yyyy-MM-dd HH:mm:ss'); log_tail = $text }
+          $d = Join-Path $env:RUNNER_TEMP 'ci-status'
+          New-Item -ItemType Directory -Force $d | Out-Null
+          Set-Location $d
+          git init -q -b ci-status
+          [IO.File]::WriteAllText((Join-Path $d 'ci-status.json'), ($s | ConvertTo-Json), (New-Object Text.UTF8Encoding($false)))
+          git add ci-status.json
+          git -c user.name=rebarbbs-ci -c user.email=ci@users.noreply.github.com commit -q -m "CI $env:RESULT - $env:VERSION (builder)"
+          git push -f -q "https://x-access-token:$($env:GH_TOKEN)@github.com/$($env:SRC_REPO).git" HEAD:refs/heads/ci-status 2>&1 | Out-Null
+          "Reported: $env:RESULT"
